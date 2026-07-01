@@ -1,0 +1,92 @@
+name: Generate & Release updatePlugins.xml
+
+# Triggers:
+#   - Manual dispatch (choose whether to publish a GitHub Release)
+#   - Weekly schedule, so the internal marketplace stays in sync automatically
+#   - On push, when the input files themselves change
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Create a GitHub Release with the generated XML"
+        type: boolean
+        default: true
+      fail_on_error:
+        description: "Fail the build if any plugin fails to resolve"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 3 * * 1" # every Monday 03:00 UTC
+  push:
+    branches: [main]
+    paths:
+      - "sample-input/inputVersion.txt"
+      - "sample-input/AllowedPlugin.xml"
+      - "generator.py"
+
+permissions:
+  contents: write # required to create tags/releases and push commits
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  generate:
+    name: Generate updatePlugins.xml
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run generator
+        env:
+          NEXUS_URL: ${{ secrets.NEXUS_URL }}
+        run: |
+          set -euo pipefail
+          FLAGS=""
+          if [ "${{ inputs.fail_on_error }}" = "true" ]; then
+            FLAGS="--fail-on-error"
+          fi
+          python generator.py \
+            --input-version sample-input/inputVersion.txt \
+            --allowed-plugins sample-input/AllowedPlugin.xml \
+            --nexus-url "$NEXUS_URL" \
+            --output updatePlugins.xml \
+            $FLAGS
+
+      - name: Validate output XML is well-formed
+        run: |
+          python -c "import xml.etree.ElementTree as ET; ET.parse('updatePlugins.xml'); print('updatePlugins.xml is well-formed')"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: updatePlugins-xml
+          path: updatePlugins.xml
+          retention-days: 30
+
+      - name: Compute release tag
+        id: tag
+        run: |
+          echo "value=plugins-$(date +'%Y%m%d-%H%M%S')" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.value }}
+          name: "Plugin repository update ${{ steps.tag.outputs.value }}"
+          body: |
+            Automated update of the internal JetBrains plugin marketplace
+            (`updatePlugins.xml`), generated from `sample-input/inputVersion.txt`
+            and `sample-input/AllowedPlugin.xml`.
+          files: updatePlugins.xml
